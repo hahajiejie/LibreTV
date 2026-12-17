@@ -1,6 +1,25 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import http from 'node:http';
-import { isPrivateIP, isValidProxyUrl, runWithSSRFProtection } from './ssrf';
+import {
+  createUpstreamDispatcher,
+  getUpstreamProxyUrl,
+  isNoProxyHost,
+  isPrivateIP,
+  isValidProxyUrl,
+  runWithSSRFProtection,
+} from './ssrf';
+
+// 连接层测试必须直连：#992 起只要宿主机配了 HTTP(S)_PROXY，ProxyAgent 就会
+// 接管连接并跳过 safeLookup/ssrfConnect。用 NO_PROXY=* 固定测试口径。
+let savedNoProxy: string | undefined;
+beforeEach(() => {
+  savedNoProxy = process.env.NO_PROXY;
+  process.env.NO_PROXY = '*';
+});
+afterEach(() => {
+  if (savedNoProxy === undefined) delete process.env.NO_PROXY;
+  else process.env.NO_PROXY = savedNoProxy;
+});
 
 describe('isPrivateIP', () => {
   it.each([
@@ -12,8 +31,15 @@ describe('isPrivateIP', () => {
     ['172.32.0.1', false],
     ['169.254.169.254', true],
     ['100.64.0.1', true],
+    ['100.65.0.1', true], // CGNAT /10 整段，不止 100.64.*
+    ['100.127.255.254', true],
+    ['100.128.0.1', false], // /10 之外即公网
+    ['0.1.2.3', true], // 0.0.0.0/8 整段
     ['::1', true],
     ['fe80::1', true],
+    ['fe81::1', true], // fe80::/10 整段
+    ['febf::1', true],
+    ['fec0::1', false],
     ['fd00::1', true],
     ['8.8.8.8', false],
     ['1.2.3.4', false],
@@ -32,6 +58,7 @@ describe('isPrivateIP', () => {
     ['[::ffff:808:808]', false], // ::ffff:8.8.8.8 公网
     ['::ffff:8.8.8.8', false],
     ['[::ffff:c0a8:164', true], // 单边括号（异常输入）仍要拦
+    ['0000:0000:0000:0000:0000:ffff:7f00:0001', true], // 全写 + 前导零的 IPv4-mapped
     ['[2606:4700::1111]', false], // 公网 IPv6 不应被误杀
   ])('%s → %s', (ip, expected) => {
     expect(isPrivateIP(ip)).toBe(expected);
@@ -223,5 +250,87 @@ describe('DNS Rebinding & Connection SSRF Protection (#941)', () => {
     } finally {
       server.close();
     }
+  });
+});
+
+
+describe('出网代理支持（#P1）', () => {
+  const PROXY_ENV_KEYS = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'] as const;
+  const NO_PROXY_ENV_KEYS = ['NO_PROXY', 'no_proxy'] as const;
+
+  function withEnv<T>(patch: Record<string, string | undefined>, fn: () => T): T {
+    const saved: Record<string, string | undefined> = {};
+    for (const key of [...PROXY_ENV_KEYS, ...NO_PROXY_ENV_KEYS]) {
+      saved[key] = process.env[key];
+      if (patch[key] === undefined) delete process.env[key];
+      else process.env[key] = patch[key];
+    }
+    try {
+      return fn();
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  it('未配置代理时返回 null', () => {
+    withEnv(
+      { HTTPS_PROXY: undefined, https_proxy: undefined, HTTP_PROXY: undefined, http_proxy: undefined },
+      () => {
+        expect(getUpstreamProxyUrl()).toBeNull();
+      }
+    );
+  });
+
+  it('读取 HTTPS_PROXY / http_proxy（小写）并忽略非法协议', () => {
+    withEnv(
+      { HTTPS_PROXY: undefined, https_proxy: undefined, HTTP_PROXY: undefined, http_proxy: undefined },
+      () => {
+        process.env.HTTPS_PROXY = 'http://127.0.0.1:7897';
+        expect(getUpstreamProxyUrl()).toBe('http://127.0.0.1:7897/');
+        delete process.env.HTTPS_PROXY;
+        process.env.http_proxy = 'http://127.0.0.1:7898';
+        expect(getUpstreamProxyUrl()).toBe('http://127.0.0.1:7898/');
+        delete process.env.http_proxy;
+        process.env.HTTPS_PROXY = 'socks5://127.0.0.1:1080';
+        expect(getUpstreamProxyUrl()).toBeNull();
+      }
+    );
+  });
+
+  it('NO_PROXY 命中时判定为直连', () => {
+    withEnv({ NO_PROXY: undefined, no_proxy: undefined }, () => {
+      process.env.NO_PROXY = 'localhost,127.0.0.1,.example.com';
+      expect(isNoProxyHost('localhost')).toBe(true);
+      expect(isNoProxyHost('127.0.0.1')).toBe(true);
+      expect(isNoProxyHost('api.example.com')).toBe(true);
+      expect(isNoProxyHost('example.com')).toBe(true);
+      expect(isNoProxyHost('notexample.com')).toBe(false);
+      expect(isNoProxyHost('api.other.com')).toBe(false);
+      delete process.env.NO_PROXY;
+      process.env.no_proxy = '*';
+      expect(isNoProxyHost('anything.com')).toBe(true);
+    });
+  });
+
+  it('配置代理后 dispatcher 走代理，未配置时走连接级 SSRF Agent', () => {
+    withEnv(
+      { HTTPS_PROXY: undefined, https_proxy: undefined, HTTP_PROXY: undefined, http_proxy: undefined, NO_PROXY: undefined, no_proxy: undefined },
+      () => {
+        const direct = createUpstreamDispatcher({ url: 'https://example.com/x' });
+        expect(direct.constructor.name).toBe('Agent');
+
+        process.env.HTTPS_PROXY = 'http://127.0.0.1:7897';
+        const proxied = createUpstreamDispatcher({ url: 'https://example.com/x' });
+        expect(proxied.constructor.name).toBe('ProxyAgent');
+
+        // 命中 NO_PROXY 的目标仍然直连
+        process.env.NO_PROXY = 'example.com';
+        const bypassed = createUpstreamDispatcher({ url: 'https://example.com/x' });
+        expect(bypassed.constructor.name).toBe('Agent');
+      }
+    );
   });
 });
